@@ -1,0 +1,105 @@
+name: Build BAE for Intel Mac (x86_64)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos-x86_64:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        run: |
+          if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+            rustup show
+          else
+            rustup default stable
+          fi
+          rustup target add x86_64-apple-darwin
+
+      - name: Build BAE (x86_64-apple-darwin)
+        run: |
+          cargo build --release --manifest-path apps/bae/Cargo.toml --target x86_64-apple-darwin
+
+      - name: Package BAE.app and DMG
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/x86_64-apple-darwin/release"
+
+          # 自动识别 apps/bae 编译出的可执行文件
+          BIN_PATH=""
+          for candidate in "$BIN_DIR/bae" "$BIN_DIR/BAE" "$BIN_DIR/better-after-effects"; do
+            if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+              BIN_PATH="$candidate"
+              break
+            fi
+          done
+          if [ -z "$BIN_PATH" ]; then
+            BIN_PATH=$(find "$BIN_DIR" -maxdepth 1 -type f -perm +111 ! -name "*.dylib" ! -name "*.d" | head -n 1)
+          fi
+          echo "Found binary: $BIN_PATH"
+          file "$BIN_PATH"
+
+          # 组装 BAE.app
+          APP_DIR="dist/BAE.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/bae"
+          chmod +x "$APP_DIR/Contents/MacOS/bae"
+
+          # 若仓库内含图标文件则自动打包
+          ICNS_FILE=$(find . -maxdepth 4 -name "*.icns" | head -n 1 || true)
+          ICON_ENTRY=""
+          if [ -n "$ICNS_FILE" ]; then
+            cp "$ICNS_FILE" "$APP_DIR/Contents/Resources/AppIcon.icns"
+            ICON_ENTRY="<key>CFBundleIconFile</key><string>AppIcon</string>"
+          fi
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>BAE</string>
+            <key>CFBundleDisplayName</key>
+            <string>BAE</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.felixdad.bae</string>
+            <key>CFBundleVersion</key>
+            <string>0.2.6</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.2.6</string>
+            <key>CFBundleExecutable</key>
+            <string>bae</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>14.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            ${ICON_ENTRY}
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc 签名并生成 DMG
+          codesign --force --deep --sign - "$APP_DIR"
+          mkdir -p dmg_stage
+          cp -R "$APP_DIR" dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "BAE (Intel x86_64)" -srcfolder dmg_stage -ov -format UDZO BAE-x86_64-macos.dmg
+
+      - name: Upload DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BAE-x86_64-macos-dmg
+          path: BAE-x86_64-macos.dmg
+          retention-days: 14
